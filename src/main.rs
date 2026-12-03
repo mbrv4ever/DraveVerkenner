@@ -1,4 +1,4 @@
-// DraveVerkenner 1.0 - snelle verkenner met voorbeeldscherm (Roger & Claudio, Dravenlock, in Rust)
+// DraveVerkenner 1.1 - snelle verkenner met voorbeeldscherm (Roger & Claudio, Dravenlock, in Rust)
 // Algemene versie (01-12-2026): werkt op elke Windows-pc, zonder vaste paden.
 // Kijken, zoeken, openen en ordenen. Verwijderen gaat ALTIJD naar de Prullenbak; overschrijven alleen na een vraag.
 #![windows_subsystem = "windows"]
@@ -26,7 +26,7 @@ fn t(nl_: &'static str, en: &'static str) -> &'static str {
     if nl() { nl_ } else { en }
 }
 
-const VERSIE: &str = "1.0";
+const VERSIE: &str = "1.1";
 const DONEER: &str = "https://paypal.me/roger076";
 const MAIL: &str = "service@dravenlock.nl";
 
@@ -85,6 +85,138 @@ mod win {
         }
         v
     }
+
+    // ---------- 1.1: register (lijst "Nieuw" zoals Windows), klembord met bestanden, Eigenschappen ----------
+    #[link(name = "advapi32")] extern "system" {
+        fn RegGetValueW(k: isize, sub: *const u16, val: *const u16, flags: u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32;
+        fn RegOpenKeyExW(k: isize, sub: *const u16, opt: u32, sam: u32, uit: *mut isize) -> i32;
+        fn RegCloseKey(k: isize) -> i32;
+    }
+    #[link(name = "shlwapi")] extern "system" { fn SHLoadIndirectString(bron: *const u16, uit: *mut u16, n: u32, r: *mut *mut std::ffi::c_void) -> i32; }
+    #[link(name = "user32")] extern "system" {
+        fn OpenClipboard(h: isize) -> i32; fn CloseClipboard() -> i32; fn EmptyClipboard() -> i32;
+        fn SetClipboardData(f: u32, h: isize) -> isize; fn GetClipboardData(f: u32) -> isize;
+        fn IsClipboardFormatAvailable(f: u32) -> i32; fn RegisterClipboardFormatW(n: *const u16) -> u32;
+        fn GetAsyncKeyState(k: i32) -> i16;
+    }
+    #[link(name = "kernel32")] extern "system" {
+        fn GlobalAlloc(f: u32, n: usize) -> isize; fn GlobalLock(h: isize) -> *mut u8; fn GlobalUnlock(h: isize) -> i32;
+        fn ExpandEnvironmentStringsW(bron: *const u16, uit: *mut u16, n: u32) -> u32;
+    }
+    #[repr(C)] struct ShInfo {
+        cb: u32, mask: u32, hwnd: isize, verb: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32,
+        inst: isize, idlist: *mut std::ffi::c_void, class: *const u16, hkey: isize, hotkey: u32, icon: isize, process: isize,
+    }
+    #[link(name = "shell32")] extern "system" {
+        fn DragQueryFileW(h: isize, i: u32, buf: *mut u16, n: u32) -> u32;
+        fn ShellExecuteExW(info: *mut ShInfo) -> i32;
+    }
+    pub const HKCR: isize = 0x80000000u32 as i32 as isize;
+    pub const HKCU: isize = 0x80000001u32 as i32 as isize;
+    fn tekst16(b: &[u8]) -> String {
+        let v: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let n = v.iter().position(|&c| c == 0).unwrap_or(v.len());
+        String::from_utf16_lossy(&v[..n])
+    }
+    pub fn uitklappen(s: &str) -> String {
+        let bron = w(s); let mut buf = vec![0u16; 2048];
+        let n = unsafe { ExpandEnvironmentStringsW(bron.as_ptr(), buf.as_mut_ptr(), 2048) } as usize;
+        if n == 0 || n > 2048 { return s.to_string(); }
+        String::from_utf16_lossy(&buf[..n.saturating_sub(1)])
+    }
+    // (soort, ruwe bytes); soort 1 = tekst, 2 = tekst met %VAR%, 3 = binair, 7 = lijst met teksten
+    pub fn reg(k: isize, sub: &str, naam: Option<&str>) -> Option<(u32, Vec<u8>)> {
+        let s = w(sub); let n = naam.map(w);
+        let np = n.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        let (mut typ, mut len) = (0u32, 0u32);
+        let vlag = 0xffff | 0x10000000; // alles, niet zelf uitklappen
+        let r = unsafe { RegGetValueW(k, s.as_ptr(), np, vlag, &mut typ, std::ptr::null_mut(), &mut len) };
+        if r != 0 { return None; }
+        let mut buf = vec![0u8; len as usize + 4];
+        let r = unsafe { RegGetValueW(k, s.as_ptr(), np, vlag, &mut typ, buf.as_mut_ptr(), &mut len) };
+        if r != 0 { return None; }
+        buf.truncate(len as usize);
+        Some((typ, buf))
+    }
+    pub fn reg_tekst(k: isize, sub: &str, naam: Option<&str>) -> Option<String> {
+        let (typ, b) = reg(k, sub, naam)?;
+        match typ { 1 => Some(tekst16(&b)), 2 => Some(uitklappen(&tekst16(&b))), _ => None }
+    }
+    pub fn reg_lijst(k: isize, sub: &str, naam: &str) -> Vec<String> {
+        let Some((7, b)) = reg(k, sub, Some(naam)) else { return vec![] };
+        let v: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        v.split(|&c| c == 0).filter(|d| !d.is_empty()).map(String::from_utf16_lossy).collect()
+    }
+    pub fn sleutel(k: isize, sub: &str) -> bool {
+        let s = w(sub); let mut h = 0isize;
+        let r = unsafe { RegOpenKeyExW(k, s.as_ptr(), 0, 0x20019, &mut h) };
+        if r == 0 { unsafe { RegCloseKey(h); } true } else { false }
+    }
+    pub fn indirect(s: &str) -> String {
+        if !s.starts_with('@') { return s.to_string(); }
+        let bron = w(s); let mut buf = vec![0u16; 512];
+        let r = unsafe { SHLoadIndirectString(bron.as_ptr(), buf.as_mut_ptr(), 512, std::ptr::null_mut()) };
+        if r != 0 { return String::new(); }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&buf[..n])
+    }
+    fn effect_formaat() -> u32 { let n = w("Preferred DropEffect"); unsafe { RegisterClipboardFormatW(n.as_ptr()) } }
+    // bestanden op het klembord van Windows zetten (dan kun je ze ook in de gewone Verkenner plakken)
+    pub fn klembord_zet(paden: &[PathBuf], knippen: bool) -> bool {
+        let mut tekst: Vec<u16> = Vec::new();
+        for p in paden { tekst.extend(p.display().to_string().encode_utf16()); tekst.push(0); }
+        tekst.push(0);
+        unsafe {
+            if OpenClipboard(0) == 0 { return false; }
+            EmptyClipboard();
+            let grootte = 20 + tekst.len() * 2;
+            let h = GlobalAlloc(0x2 | 0x40, grootte);
+            if h == 0 { CloseClipboard(); return false; }
+            let p = GlobalLock(h);
+            let kop: [u32; 5] = [20, 0, 0, 0, 1]; // DROPFILES: pFiles=20, pt=(0,0), fNC=0, fWide=1
+            std::ptr::copy_nonoverlapping(kop.as_ptr() as *const u8, p, 20);
+            std::ptr::copy_nonoverlapping(tekst.as_ptr() as *const u8, p.add(20), tekst.len() * 2);
+            GlobalUnlock(h);
+            SetClipboardData(15, h);
+            let e = GlobalAlloc(0x2 | 0x40, 4);
+            if e != 0 { let q = GlobalLock(e) as *mut u32; *q = if knippen { 2 } else { 5 }; GlobalUnlock(e); SetClipboardData(effect_formaat(), e); }
+            CloseClipboard();
+        }
+        true
+    }
+    // (bestanden, knippen?) van het klembord van Windows
+    pub fn klembord_lees() -> Option<(Vec<PathBuf>, bool)> {
+        unsafe {
+            if IsClipboardFormatAvailable(15) == 0 { return None; }
+            if OpenClipboard(0) == 0 { return None; }
+            let h = GetClipboardData(15);
+            let mut v = Vec::new();
+            if h != 0 {
+                let n = DragQueryFileW(h, 0xFFFFFFFF, std::ptr::null_mut(), 0);
+                for i in 0..n {
+                    let len = DragQueryFileW(h, i, std::ptr::null_mut(), 0);
+                    let mut buf = vec![0u16; len as usize + 1];
+                    DragQueryFileW(h, i, buf.as_mut_ptr(), len + 1);
+                    v.push(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+                }
+            }
+            let mut knip = false;
+            let e = GetClipboardData(effect_formaat());
+            if e != 0 { let q = GlobalLock(e) as *const u32; if !q.is_null() { knip = *q & 2 != 0 && *q & 1 == 0; GlobalUnlock(e); } }
+            CloseClipboard();
+            if v.is_empty() { None } else { Some((v, knip)) }
+        }
+    }
+    pub fn klembord_leeg() { unsafe { if OpenClipboard(0) != 0 { EmptyClipboard(); CloseClipboard(); } } }
+    pub fn toets(vk: i32) -> bool { unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 } }
+    // het venster Eigenschappen van Windows
+    pub fn eigenschappen(p: &std::path::Path) {
+        let werk = w("properties"); let f = w(&p.display().to_string());
+        let mut i = ShInfo { cb: std::mem::size_of::<ShInfo>() as u32, mask: 0x0000000C, hwnd: 0, verb: werk.as_ptr(), file: f.as_ptr(),
+            params: std::ptr::null(), dir: std::ptr::null(), show: 1, inst: 0, idlist: std::ptr::null_mut(), class: std::ptr::null(),
+            hkey: 0, hotkey: 0, icon: 0, process: 0 };
+        unsafe { ShellExecuteExW(&mut i); }
+    }
 }
 #[cfg(not(windows))]
 mod win {
@@ -94,6 +226,18 @@ mod win {
     pub const AFBEELDINGEN: Guid = Guid; pub const MUZIEK: Guid = Guid; pub const VIDEOS: Guid = Guid; pub const PERSOONLIJK: Guid = Guid;
     pub fn map(_: &Guid) -> Option<PathBuf> { None }
     pub fn schijven() -> Vec<(char, u32, String)> { vec![] }
+    pub const HKCR: isize = 0; pub const HKCU: isize = 0;
+    pub fn reg_tekst(_: isize, _: &str, _: Option<&str>) -> Option<String> { None }
+    pub fn reg(_: isize, _: &str, _: Option<&str>) -> Option<(u32, Vec<u8>)> { None }
+    pub fn reg_lijst(_: isize, _: &str, _: &str) -> Vec<String> { vec![] }
+    pub fn sleutel(_: isize, _: &str) -> bool { false }
+    pub fn indirect(s: &str) -> String { s.to_string() }
+    pub fn uitklappen(s: &str) -> String { s.to_string() }
+    pub fn klembord_zet(_: &[PathBuf], _: bool) -> bool { false }
+    pub fn klembord_lees() -> Option<(Vec<PathBuf>, bool)> { None }
+    pub fn klembord_leeg() {}
+    pub fn toets(_: i32) -> bool { false }
+    pub fn eigenschappen(_: &std::path::Path) {}
 }
 
 fn exe_map() -> PathBuf {
@@ -223,6 +367,90 @@ fn wijs_aan(p: &Path) {
     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
 }
 
+
+// ---------- 1.1: rechtsklik "Nieuw", precies de lijst die Windows zelf ook laat zien ----------
+#[derive(Clone)]
+enum Hoe { Leeg, Sjabloon(PathBuf), Data(Vec<u8>), Opdracht(String) }
+#[derive(Clone)]
+struct NieuwSoort { naam: String, ext: String, hoe: Hoe }
+
+fn sjabloon(f: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(f);
+    if p.is_absolute() { return if p.is_file() { Some(p) } else { None }; }
+    let mut plekken = vec![];
+    if let Ok(r) = std::env::var("SystemRoot") { plekken.push(PathBuf::from(r).join("ShellNew")); }
+    if let Ok(a) = std::env::var("APPDATA") { plekken.push(PathBuf::from(a).join("Microsoft\\Windows\\Templates")); }
+    if let Ok(a) = std::env::var("ALLUSERSPROFILE") { plekken.push(PathBuf::from(a).join("Microsoft\\Windows\\Templates")); }
+    plekken.into_iter().map(|m| m.join(f)).find(|q| q.is_file())
+}
+fn nieuw_soorten() -> Vec<NieuwSoort> {
+    let mut lijst = win::reg_lijst(win::HKCU, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Discardable\\PostSetup\\ShellNew", "Classes");
+    if lijst.is_empty() { lijst = [".lnk", ".txt", ".bmp", ".rtf", ".zip"].iter().map(|x| x.to_string()).collect(); }
+    let mut v: Vec<NieuwSoort> = vec![];
+    for e in lijst {
+        if !e.starts_with('.') { continue; }
+        let progid = win::reg_tekst(win::HKCR, &e, None).filter(|x| !x.is_empty());
+        let mut sl = None;
+        if let Some(pid) = &progid { let k = format!("{}\\{}\\ShellNew", e, pid); if win::sleutel(win::HKCR, &k) { sl = Some(k); } }
+        if sl.is_none() { let k = format!("{}\\ShellNew", e); if win::sleutel(win::HKCR, &k) { sl = Some(k); } }
+        let Some(k) = sl else { continue };
+        let hoe = if e.eq_ignore_ascii_case(".lnk") { Hoe::Opdracht("rundll32.exe appwiz.cpl,NewLinkHere %1".into()) }
+            else if let Some(c) = win::reg_tekst(win::HKCR, &k, Some("Command")) { Hoe::Opdracht(win::uitklappen(&c)) }
+            else if let Some(f) = win::reg_tekst(win::HKCR, &k, Some("FileName")) { sjabloon(&win::uitklappen(&f)).map(Hoe::Sjabloon).unwrap_or(Hoe::Leeg) }
+            else if let Some((typ, b)) = win::reg(win::HKCR, &k, Some("Data")) {
+                if typ == 3 { Hoe::Data(b) } else {
+                    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+                    Hoe::Data(String::from_utf16_lossy(&w).into_bytes())
+                }
+            }
+            else if win::reg(win::HKCR, &k, Some("NullFile")).is_some() { Hoe::Leeg }
+            else { continue };
+        let mut naam = win::reg_tekst(win::HKCR, &k, Some("ItemName")).map(|x| win::indirect(&win::uitklappen(&x))).unwrap_or_default();
+        if naam.is_empty() { if let Some(pid) = &progid {
+            if let Some(f) = win::reg_tekst(win::HKCR, pid, Some("FriendlyTypeName")) { naam = win::indirect(&win::uitklappen(&f)); }
+            if naam.is_empty() { naam = win::reg_tekst(win::HKCR, pid, None).map(|x| win::indirect(&win::uitklappen(&x))).unwrap_or_default(); }
+        } }
+        if naam.trim().is_empty() { naam = format!("{} {}", e.trim_start_matches('.').to_uppercase(), t("bestand", "file")); }
+        if v.iter().any(|x| x.naam == naam) { continue; }
+        v.push(NieuwSoort { naam, ext: e, hoe });
+    }
+    // vaste basis (nieuwe Kladblok/Paint zetten dit niet meer op de oude plek in het register)
+    for (e, n_nl, n_en, altijd) in [(".txt", "Tekstdocument", "Text Document", true), (".bmp", "Bitmapafbeelding", "Bitmap image", false),
+                                    (".py", "PY-bestand", "PY file", false), (".rtf", "RTF-document", "RTF document", false)] {
+        if v.iter().any(|x| x.ext.eq_ignore_ascii_case(e)) { continue; }
+        if !altijd && !win::sleutel(win::HKCR, e) { continue; }
+        v.push(NieuwSoort { naam: t(n_nl, n_en).into(), ext: e.into(), hoe: Hoe::Leeg });
+    }
+    v.sort_by(|a, b| (a.ext != ".lnk").cmp(&(b.ext != ".lnk")).then(a.naam.to_lowercase().cmp(&b.naam.to_lowercase())));
+    v
+}
+// maakt het nieuwe bestand; Some(pad) = daarna meteen de naam laten wijzigen (zoals Windows)
+fn maak_nieuw(map: &Path, s: &NieuwSoort) -> Result<Option<PathBuf>, String> {
+    // "Nieuw tekstdocument.txt" zoals Windows; namen met een hoofdletter in het midden (OpenDocument) blijven zoals ze zijn
+    let soortnaam = if nl() && !s.naam.chars().skip(1).any(|c| c.is_uppercase()) {
+        let mut c = s.naam.chars(); match c.next() { Some(f) => f.to_lowercase().collect::<String>() + c.as_str(), None => String::new() }
+    } else { s.naam.clone() };
+    let pad = vrije_naam(map, &format!("{} {}{}", t("Nieuw", "New"), soortnaam, s.ext));
+    match &s.hoe {
+        Hoe::Leeg => std::fs::write(&pad, b"").map_err(|e| e.to_string())?,
+        Hoe::Sjabloon(b) => { std::fs::copy(b, &pad).map_err(|e| e.to_string())?; }
+        Hoe::Data(d) => std::fs::write(&pad, d).map_err(|e| e.to_string())?,
+        Hoe::Opdracht(c) => {
+            // zoals Windows: eerst een leeg bestand, dan het programma (bv. de wizard voor een snelkoppeling) het laten afmaken
+            std::fs::write(&pad, b"").map_err(|e| e.to_string())?;
+            let c = c.replace("%1", &pad.display().to_string());
+            let (prog, rest) = if let Some(r) = c.strip_prefix('"') {
+                let e = r.find('"').unwrap_or(r.len());
+                (r[..e].to_string(), r.get(e + 1..).unwrap_or("").trim().to_string())
+            } else { match c.find(' ') { Some(i) => (c[..i].to_string(), c[i + 1..].trim().to_string()), None => (c.clone(), String::new()) } };
+            #[cfg(windows)] { use std::os::windows::process::CommandExt; let _ = std::process::Command::new(prog).raw_arg(rest).current_dir(map).spawn(); }
+            #[cfg(not(windows))] { let _ = (prog, rest); }
+            return Ok(None);
+        }
+    }
+    Ok(Some(pad))
+}
+
 // ---------- zoeken (zoals DraveSnelZoek) ----------
 #[derive(Default)]
 struct Zoektocht {
@@ -313,6 +541,10 @@ struct Klus {
 
 fn naam_van(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() }
 
+fn vrije_naam(map: &Path, naam: &str) -> PathBuf {
+    let p = map.join(naam);
+    if p.exists() { uniek(map, naam) } else { p }
+}
 fn uniek(map: &Path, naam: &str) -> PathBuf {
     let p = Path::new(naam);
     let stam = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| naam.to_string());
@@ -395,7 +627,7 @@ enum Dialoog {
     PlekNaam { pad: PathBuf, naam: String, eerste: bool },
 }
 
-enum Doe { Hernoem, NieuweMap, Verwijder, Verplaats, Kopieer, Alles, Open }
+enum Doe { Hernoem, NieuweMap, Verwijder, Verplaats, Kopieer, Alles, Open, Knip, Kopie, Plak(Option<PathBuf>), Eigenschap(Option<PathBuf>), Nieuw(usize), Ververs }
 
 // ---------- de app ----------
 struct App {
@@ -425,6 +657,13 @@ struct App {
     wacht_kies: Option<PathBuf>,
     demo_verplaats: bool,
     demo_zoek: Option<String>,
+    // 1.1
+    soorten: Vec<NieuwSoort>,
+    slepen: Option<Vec<PathBuf>>,
+    plek_vakken: Vec<(egui::Rect, PathBuf)>,
+    v_was: bool,
+    tabs: Vec<(PathBuf, Vec<PathBuf>)>,
+    actief: usize,
 }
 
 impl App {
@@ -442,10 +681,44 @@ impl App {
         let mut a = App { map: start.clone(), adres: String::new(), items: vec![], fout: None, laden: None, terug: vec![],
             gekozen: None, selectie: Default::default(), anker: None, voorbeeld: Voorbeeld::Leeg, vb_kanaal: None,
             woord: String::new(), tocht: None, start: Instant::now(), duur: 0.0, plekken, eigen: lees_eigen(), schijven: schijf_plekken(), schijf_tijd: Instant::now(), dialoog: None, klus: None, melding: None, sleep: None, wacht_kies, demo_verplaats: args.iter().any(|a| a == "--verplaats"),
-            demo_zoek: args.iter().find_map(|a| a.strip_prefix("--zoek=").map(String::from)) };
+            demo_zoek: args.iter().find_map(|a| a.strip_prefix("--zoek=").map(String::from)),
+            soorten: nieuw_soorten(), slepen: None, plek_vakken: vec![], v_was: false,
+            tabs: vec![(start.clone(), vec![])], actief: 0 };
         if args.iter().any(|a| a == "--over") { a.dialoog = Some(Dialoog::Over); }
         a.ga_naar(start, false);
         a
+    }
+
+    // tabbladen: elk tabblad onthoudt zijn eigen map en zijn eigen Terug-lijst
+    fn naar_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() || i == self.actief { return; }
+        self.tabs[self.actief] = (self.map.clone(), std::mem::take(&mut self.terug));
+        self.actief = i;
+        let (m, terug) = self.tabs[i].clone();
+        if let Some(z) = &self.tocht { z.stop.store(true, Ordering::Relaxed); }
+        self.tocht = None; self.woord.clear();
+        self.ga_naar(m, false);
+        self.terug = terug;
+    }
+    fn nieuwe_tab(&mut self) {
+        self.tabs[self.actief] = (self.map.clone(), self.terug.clone());
+        let start = self.plekken.first().map(|(_, p)| p.clone()).unwrap_or_else(|| self.map.clone());
+        self.tabs.push((start.clone(), vec![]));
+        let n = self.tabs.len() - 1;
+        self.actief = n;
+        self.ga_naar(start, false); self.terug.clear();
+    }
+    fn sluit_tab(&mut self, i: usize) {
+        if self.tabs.len() <= 1 || i >= self.tabs.len() { return; }
+        if i == self.actief {
+            self.tabs.remove(i);
+            self.actief = i.min(self.tabs.len() - 1);
+            let (m, terug) = self.tabs[self.actief].clone();
+            self.ga_naar(m, false); self.terug = terug;
+        } else {
+            self.tabs.remove(i);
+            if i < self.actief { self.actief -= 1; }
+        }
     }
 
     fn ga_naar(&mut self, p: PathBuf, onthoud: bool) {
@@ -514,7 +787,36 @@ impl App {
             Doe::Alles => { self.selectie = lijst.iter().map(|i| i.pad.clone()).collect(); }
             Doe::NieuweMap => { if self.tocht.is_none() { self.dialoog = Some(Dialoog::NieuweMap { naam: t("Nieuwe map", "New folder").into(), fout: None, eerste: true }); } }
             Doe::Open => { if let Some(p) = paden.first() { if p.is_dir() { self.ga_naar(p.clone(), true); } else { open(p); } } }
+            Doe::Ververs => self.ververs(),
+            Doe::Plak(doel) => {
+                if self.tocht.is_some() && doel.is_none() { return; }
+                let doel = doel.unwrap_or_else(|| self.map.clone());
+                match win::klembord_lees() {
+                    Some((p, knip)) => { if knip { win::klembord_leeg(); } self.naar_map(p, doel, !knip); }
+                    None => self.meld(t("Er staat niets om te plakken op het klembord.", "There is nothing to paste on the clipboard.").into()),
+                }
+            }
+            Doe::Eigenschap(Some(p)) => win::eigenschappen(&p),
+            Doe::Nieuw(i) => {
+                if self.tocht.is_some() { return; }
+                if let Some(s) = self.soorten.get(i).cloned() {
+                    match maak_nieuw(&self.map, &s) {
+                        Ok(Some(pad)) => { self.selectie.clear(); self.selectie.insert(pad.clone()); self.gekozen = Some(pad.clone());
+                                           self.dialoog = Some(Dialoog::Hernoem { naam: naam_van(&pad), pad, fout: None, eerste: true }); self.ververs(); }
+                        Ok(None) => { self.ververs(); }
+                        Err(e) => self.meld(format!("{} {}", t("Maken niet gelukt:", "Could not create:"), e)),
+                    }
+                }
+            }
             _ if paden.is_empty() => {}
+            Doe::Eigenschap(None) => win::eigenschappen(&paden[0]),
+            Doe::Knip | Doe::Kopie => {
+                let knip = matches!(d, Doe::Knip);
+                if win::klembord_zet(&paden, knip) {
+                    self.meld(format!("{} {}", paden.len(), if knip { t("geknipt. Ga naar een map en kies Plakken (Ctrl + V).", "cut. Go to a folder and choose Paste (Ctrl + V).") }
+                                                            else { t("gekopieerd. Ga naar een map en kies Plakken (Ctrl + V).", "copied. Go to a folder and choose Paste (Ctrl + V).") }));
+                }
+            }
             Doe::Hernoem => { if paden.len() == 1 { self.dialoog = Some(Dialoog::Hernoem { naam: naam_van(&paden[0]), pad: paden[0].clone(), fout: None, eerste: true }); } }
             Doe::Verwijder => self.dialoog = Some(Dialoog::Verwijder { paden }),
             Doe::Verplaats | Doe::Kopieer => {
@@ -522,6 +824,16 @@ impl App {
                 self.dialoog = Some(Dialoog::Kies { paden, kopie: matches!(d, Doe::Kopieer), mappen: submappen(&doel), doel });
             }
         }
+    }
+
+    // verplaatsen of kopiëren naar een map (slepen en plakken); vraagt eerst bij dubbele namen
+    fn naar_map(&mut self, paden: Vec<PathBuf>, doel: PathBuf, kopie: bool) {
+        let paden: Vec<PathBuf> = paden.into_iter().filter(|p| !doel.starts_with(p)).collect();
+        if paden.is_empty() { self.meld(t("Een map kan niet in zichzelf.", "A folder cannot go into itself.").into()); return; }
+        if !kopie && paden.iter().all(|p| p.parent() == Some(doel.as_path())) { return; }
+        let dubbel = paden.iter().filter(|p| doel.join(naam_van(p)).exists() && p.parent() != Some(doel.as_path())).count();
+        if dubbel > 0 { self.dialoog = Some(Dialoog::Dubbel { paden, kopie, doel, aantal: dubbel }); }
+        else { self.start_klus(paden, doel, kopie, BijDubbel::BeideHouden); }
     }
 
     fn start_klus(&mut self, paden: Vec<PathBuf>, doel: PathBuf, kopie: bool, bij: BijDubbel) {
@@ -815,6 +1127,8 @@ impl eframe::App for App {
         // sneltoetsen (niet als je aan het typen bent of er een vraag openstaat)
         let mut doe: Option<Doe> = None;
         let mut naar: Option<PathBuf> = None;
+        let mut tab_actie: Option<(usize, bool)> = None; // (index, nieuw?)  nieuw=false + index = sluiten; wissel via tab_kies
+        let mut tab_kies: Option<usize> = None;
         if self.dialoog.is_none() && !ctx.wants_keyboard_input() {
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::Delete) { doe = Some(Doe::Verwijder); }
@@ -822,7 +1136,17 @@ impl eframe::App for App {
                 if i.modifiers.command && i.key_pressed(egui::Key::A) { doe = Some(Doe::Alles); }
                 if i.key_pressed(egui::Key::Enter) { doe = Some(Doe::Open); }
                 if i.key_pressed(egui::Key::Backspace) { if let Some(p) = self.terug.last() { naar = Some(p.clone()); } }
+                for e in &i.events {
+                    match e { egui::Event::Copy => doe = Some(Doe::Kopie), egui::Event::Cut => doe = Some(Doe::Knip), _ => {} }
+                }
+                if i.key_pressed(egui::Key::F5) { doe = Some(Doe::Ververs); }
+                if i.modifiers.command && i.key_pressed(egui::Key::T) { tab_actie = Some((0, true)); }
+                if i.modifiers.command && i.key_pressed(egui::Key::W) { tab_actie = Some((usize::MAX, false)); }
             });
+            // Ctrl + V: egui ziet geen bestanden op het klembord, dus zelf de toetsen bekijken
+            let v_nu = ctx.input(|i| i.focused && i.modifiers.command) && win::toets(0x56);
+            if v_nu && !self.v_was { doe = Some(Doe::Plak(None)); }
+            self.v_was = v_nu;
             if naar.is_some() { self.terug.pop(); }
         }
 
@@ -832,6 +1156,7 @@ impl eframe::App for App {
 
         // ---- links: vaste plekken ----
         let mut weg: Option<usize> = None;
+        self.plek_vakken.clear();
         egui::SidePanel::left("plekken").resizable(false).exact_width(230.0)
             .frame(egui::Frame::new().fill(VAK).inner_margin(14.0)).show(ctx, |ui| {
             ui.label(egui::RichText::new("DraveVerkenner").size(24.0).strong().color(ACCENT));
@@ -841,13 +1166,17 @@ impl eframe::App for App {
                 let kopje = |ui: &mut egui::Ui, s: &str| { ui.add_space(6.0); ui.label(egui::RichText::new(s).size(15.0).strong().color(ZACHT)); ui.add_space(2.0); };
                 kopje(ui, t("SNEL NAAR", "QUICK ACCESS"));
                 for (naam, p) in self.plekken.clone() {
-                    if Self::knop(ui, &naam, self.map == p, 196.0).clicked() { self.terug.push(self.map.clone()); naar = Some(p); }
+                    let r = Self::knop(ui, &naam, self.map == p, 196.0);
+                    self.plek_vakken.push((r.rect, p.clone()));
+                    if r.clicked() { self.terug.push(self.map.clone()); naar = Some(p); }
                     ui.add_space(3.0);
                 }
                 kopje(ui, t("MIJN PLEKKEN", "MY PLACES"));
                 for (i, (naam, p)) in self.eigen.clone().into_iter().enumerate() {
                     ui.horizontal(|ui| {
-                        if Self::knop(ui, &naam, self.map == p, 152.0).clicked() { self.terug.push(self.map.clone()); naar = Some(p.clone()); }
+                        let r = Self::knop(ui, &naam, self.map == p, 152.0);
+                        self.plek_vakken.push((r.rect, p.clone()));
+                        if r.clicked() { self.terug.push(self.map.clone()); naar = Some(p.clone()); }
                         let x = ui.add(egui::Button::new(egui::RichText::new("×").size(22.0).color(ZACHT)).fill(VAK).min_size(egui::vec2(36.0, 40.0)))
                             .on_hover_text(t("Weghalen uit dit lijstje (de map zelf blijft)", "Remove from this list (the folder stays)"));
                         if x.clicked() { weg = Some(i); }
@@ -861,7 +1190,9 @@ impl eframe::App for App {
                 }
                 kopje(ui, t("SCHIJVEN", "DRIVES"));
                 for (naam, p) in self.schijven.clone() {
-                    if Self::knop(ui, &naam, self.map == p, 196.0).clicked() { self.terug.push(self.map.clone()); naar = Some(p); }
+                    let r = Self::knop(ui, &naam, self.map == p, 196.0);
+                    self.plek_vakken.push((r.rect, p.clone()));
+                    if r.clicked() { self.terug.push(self.map.clone()); naar = Some(p); }
                     ui.add_space(3.0);
                 }
             });
@@ -903,8 +1234,8 @@ impl eframe::App for App {
             }
             let item = self.gekozen.as_ref().and_then(|g| lijst.iter().find(|i| &i.pad == g).cloned());
             let Some(it) = item else {
-                ui.label(egui::RichText::new(t("Klik een keer op een bestand om het hier te zien.\nDubbelklik om het te openen.\n\nMeer kiezen: klik de vakjes aan, sleep met de muis een kader, of Ctrl/Shift + klik.",
-                    "Click a file once to see it here.\nDouble-click to open it.\n\nSelect more: Ctrl + click or Shift + click.")).size(17.0).color(ZACHT));
+                ui.label(egui::RichText::new(t("Klik een keer op een bestand om het hier te zien.\nDubbelklik om het te openen.\n\nMeer kiezen: klik de vakjes aan, sleep met de muis een kader, of Ctrl/Shift + klik.\n\nVerplaatsen: sleep wat je gekozen hebt naar een map (houd Ctrl vast om te kopiëren).\n\nKlik met rechts op een lege plek voor Nieuw en Plakken.",
+                    "Click a file once to see it here.\nDouble-click to open it.\n\nSelect more: Ctrl + click or Shift + click.\n\nMove: drag what you selected onto a folder (hold Ctrl to copy).\n\nRight-click an empty spot for New and Paste.")).size(17.0).color(ZACHT));
                 return;
             };
             ui.horizontal(|ui| {
@@ -950,7 +1281,31 @@ impl eframe::App for App {
         let mut klik: Option<(usize, bool, bool, bool)> = None; // (index, dubbel, rechts, vinkje)
         let mut rijen: Vec<(usize, egui::Rect)> = vec![];
         let mut sleep_start: Option<egui::Pos2> = None;
+        let mut sleep_items = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(ACHTER).inner_margin(14.0)).show(ctx, |ui| {
+            // ---- tabbladen ----
+            ui.horizontal_wrapped(|ui| {
+                let n = self.tabs.len();
+                for i in 0..n {
+                    let m = if i == self.actief { self.map.clone() } else { self.tabs[i].0.clone() };
+                    let mut naam = naam_van(&m); if naam.is_empty() { naam = m.display().to_string(); }
+                    let naam: String = if naam.chars().count() > 22 { naam.chars().take(21).collect::<String>() + "…" } else { naam };
+                    let aan = i == self.actief;
+                    let r = ui.add(egui::Button::new(egui::RichText::new(naam).size(16.0).color(if aan { ACHTER } else { TEKST }))
+                        .fill(if aan { ACCENT } else { VAK2 }).corner_radius(8.0).min_size(egui::vec2(0.0, 32.0)))
+                        .on_hover_text(m.display().to_string());
+                    self.plek_vakken.push((r.rect, m.clone()));
+                    if r.clicked() { tab_kies = Some(i); }
+                    if r.middle_clicked() && n > 1 { tab_actie = Some((i, false)); }
+                    if n > 1 && ui.add(egui::Button::new(egui::RichText::new("×").size(18.0).color(ZACHT)).fill(ACHTER).min_size(egui::vec2(26.0, 32.0)))
+                        .on_hover_text(t("Tabblad sluiten (Ctrl + W)", "Close tab (Ctrl + W)")).clicked() { tab_actie = Some((i, false)); }
+                    ui.add_space(4.0);
+                }
+                if ui.add(egui::Button::new(egui::RichText::new(t("+ Tabblad", "+ Tab")).size(16.0).color(ACCENT)).fill(ACHTER)
+                    .stroke(egui::Stroke::new(1.0_f32, RAND)).corner_radius(8.0).min_size(egui::vec2(0.0, 32.0)))
+                    .on_hover_text(t("Nieuw tabblad (Ctrl + T). Sleep bestanden op een tabblad om ze daarheen te verplaatsen.", "New tab (Ctrl + T). Drag files onto a tab to move them there.")).clicked() { tab_actie = Some((0, true)); }
+            });
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let heeft_terug = !self.terug.is_empty();
                 if ui.add_enabled(heeft_terug, egui::Button::new(egui::RichText::new(t("◀ Terug", "◀ Back")).size(18.0).color(TEKST))
@@ -999,6 +1354,10 @@ impl eframe::App for App {
             ui.add_space(4.0);
             let zoekmodus = self.tocht.is_some();
             let mut menu: Option<Doe> = None;
+            // de lege plek in de lijst: rechtsklik = Nieuw / Plakken, gewone klik = niets meer gekozen
+            let vlak = ui.available_rect_before_wrap();
+            let achter = ui.interact(vlak, egui::Id::new("lijst_achter"), egui::Sense::click());
+            let soorten: Vec<String> = self.soorten.iter().map(|s| s.naam.clone()).collect();
             egui::ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false).show_rows(ui, 36.0, lijst.len(), |ui, rij| {
                 for idx in rij {
                     let it = &lijst[idx];
@@ -1010,7 +1369,12 @@ impl eframe::App for App {
                     let breed = ui.available_width();
                     let (rect, r) = ui.allocate_exact_size(egui::vec2(breed, 34.0), egui::Sense::click_and_drag());
                     rijen.push((idx, rect));
-                    if r.drag_started() { sleep_start = r.interact_pointer_pos(); }
+                    if r.drag_started() {
+                        let oorsprong = ui.input(|i| i.pointer.press_origin());
+                        let op_vakje = oorsprong.map(|p| egui::Rect::from_center_size(rect.left_center() + egui::vec2(20.0, 0.0), egui::vec2(34.0, 34.0)).contains(p)).unwrap_or(false);
+                        // al gekozen = verslepen naar een map; anders een kader trekken om te kiezen
+                        if aan && !op_vakje { sleep_items = true; } else { sleep_start = oorsprong.or(r.interact_pointer_pos()); }
+                    }
                     let kleur = if aan { VAK2 } else if r.hovered() { VAK } else { ACHTER };
                     ui.painter().rect(rect, 6.0, kleur, if aan { egui::Stroke::new(1.5_f32, ACCENT) } else { egui::Stroke::NONE }, egui::StrokeKind::Inside);
                     // aanklikvakje
@@ -1033,17 +1397,44 @@ impl eframe::App for App {
                     if r.double_clicked() && !op_vak { klik = Some((idx, true, false, false)); }
                     else if r.clicked() { klik = Some((idx, false, false, op_vak)); }
                     else if r.secondary_clicked() { klik = Some((idx, false, true, false)); }
+                    let is_map = it.map; let pad = it.pad.clone();
                     r.context_menu(|ui| {
-                        ui.set_min_width(220.0);
-                        let item = |ui: &mut egui::Ui, s: &str| ui.add(egui::Button::new(egui::RichText::new(s).size(17.0)).min_size(egui::vec2(210.0, 32.0))).clicked();
+                        ui.set_min_width(240.0);
+                        let item = |ui: &mut egui::Ui, s: &str| ui.add(egui::Button::new(egui::RichText::new(s).size(17.0)).min_size(egui::vec2(230.0, 32.0))).clicked();
                         if item(ui, t("Openen", "Open")) { menu = Some(Doe::Open); ui.close(); }
-                        if item(ui, t("✏ Naam wijzigen", "✏ Rename")) { menu = Some(Doe::Hernoem); ui.close(); }
+                        ui.separator();
+                        if item(ui, t("✂ Knippen        Ctrl+X", "✂ Cut        Ctrl+X")) { menu = Some(Doe::Knip); ui.close(); }
+                        if item(ui, t("📄 Kopiëren      Ctrl+C", "📄 Copy       Ctrl+C")) { menu = Some(Doe::Kopie); ui.close(); }
+                        if is_map && win::klembord_lees().is_some() && item(ui, t("📥 Plakken in deze map", "📥 Paste into this folder")) { menu = Some(Doe::Plak(Some(pad.clone()))); ui.close(); }
+                        ui.separator();
+                        if item(ui, t("✏ Naam wijzigen   F2", "✏ Rename   F2")) { menu = Some(Doe::Hernoem); ui.close(); }
                         if item(ui, t("➡ Verplaatsen naar...", "➡ Move to...")) { menu = Some(Doe::Verplaats); ui.close(); }
                         if item(ui, t("📋 Kopiëren naar...", "📋 Copy to...")) { menu = Some(Doe::Kopieer); ui.close(); }
-                        if item(ui, t("🗑 Verwijderen", "🗑 Delete")) { menu = Some(Doe::Verwijder); ui.close(); }
+                        if item(ui, t("🗑 Verwijderen     Del", "🗑 Delete     Del")) { menu = Some(Doe::Verwijder); ui.close(); }
+                        ui.separator();
+                        if item(ui, t("ℹ Eigenschappen", "ℹ Properties")) { menu = Some(Doe::Eigenschap(None)); ui.close(); }
                     });
                     ui.add_space(2.0);
                 }
+            });
+            if achter.clicked() && self.sleep.is_none() { self.selectie.clear(); }
+            achter.context_menu(|ui| {
+                ui.set_min_width(240.0);
+                let item = |ui: &mut egui::Ui, s: &str, mag: bool| ui.add_enabled(mag, egui::Button::new(egui::RichText::new(s).size(17.0)).min_size(egui::vec2(230.0, 32.0))).clicked();
+                ui.add_enabled_ui(!zoekmodus, |ui| {
+                    ui.menu_button(egui::RichText::new(t("➕ Nieuw", "➕ New")).size(17.0), |ui| {
+                        ui.set_min_width(260.0);
+                        if item(ui, t("📁 Map", "📁 Folder"), true) { menu = Some(Doe::NieuweMap); ui.close(); }
+                        ui.separator();
+                        for (i, n) in soorten.iter().enumerate() { if item(ui, n, true) { menu = Some(Doe::Nieuw(i)); ui.close(); } }
+                    });
+                });
+                if item(ui, t("📥 Plakken        Ctrl+V", "📥 Paste       Ctrl+V"), !zoekmodus && win::klembord_lees().is_some()) { menu = Some(Doe::Plak(None)); ui.close(); }
+                ui.separator();
+                if item(ui, t("Alles kiezen     Ctrl+A", "Select all     Ctrl+A"), true) { menu = Some(Doe::Alles); ui.close(); }
+                if item(ui, t("🔄 Vernieuwen      F5", "🔄 Refresh      F5"), true) { menu = Some(Doe::Ververs); ui.close(); }
+                ui.separator();
+                if item(ui, t("ℹ Eigenschappen van deze map", "ℹ Properties of this folder"), !zoekmodus) { menu = Some(Doe::Eigenschap(Some(self.map.clone()))); ui.close(); }
             });
             if menu.is_some() { doe = menu; }
         });
@@ -1064,6 +1455,36 @@ impl eframe::App for App {
                 verf.rect(kader, 4.0, egui::Color32::from_rgba_unmultiplied(0xb5, 0x9c, 0xff, 40), egui::Stroke::new(1.5_f32, ACCENT), egui::StrokeKind::Inside);
             }
             if los { self.sleep = None; } else { ctx.request_repaint(); }
+        }
+
+        // verslepen naar een map (in de lijst of links bij de plekken); Ctrl = kopiëren
+        if sleep_items { self.slepen = Some(self.gekozen_lijst(&lijst)); }
+        if let Some(paden) = self.slepen.clone() {
+            let (pos, los, ctrl) = ctx.input(|i| (i.pointer.latest_pos(), !i.pointer.primary_down(), i.modifiers.command));
+            let mut doel: Option<(egui::Rect, PathBuf)> = None;
+            if let Some(p) = pos {
+                for (idx, r) in &rijen {
+                    let it = &lijst[*idx];
+                    if it.map && r.contains(p) && !paden.contains(&it.pad) { doel = Some((*r, it.pad.clone())); }
+                }
+                if doel.is_none() { for (r, q) in &self.plek_vakken { if r.contains(p) { doel = Some((*r, q.clone())); } } }
+                let verf = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("slepen")));
+                if let Some((r, _)) = &doel { verf.rect_stroke(r.expand(2.0), 8.0, egui::Stroke::new(3.0_f32, ACCENT), egui::StrokeKind::Outside); }
+                let wat = if paden.len() == 1 { naam_van(&paden[0]) } else { format!("{} {}", paden.len(), t("dingen", "items")) };
+                let label = match &doel {
+                    Some((_, q)) => format!("{} {}  →  {}", if ctrl { t("Kopiëren:", "Copy:") } else { t("Verplaatsen:", "Move:") }, wat,
+                                            if naam_van(q).is_empty() { q.display().to_string() } else { naam_van(q) }),
+                    None => format!("{}   ({})", wat, t("laat los op een map; Ctrl = kopiëren", "drop on a folder; Ctrl = copy")),
+                };
+                let g = verf.layout_no_wrap(label, egui::FontId::proportional(17.0), TEKST);
+                let vak = egui::Rect::from_min_size(p + egui::vec2(18.0, 14.0), g.size() + egui::vec2(20.0, 12.0));
+                verf.rect(vak, 8.0, VAK2, egui::Stroke::new(1.5_f32, ACCENT), egui::StrokeKind::Inside);
+                verf.galley(vak.min + egui::vec2(10.0, 6.0), g, TEKST);
+            }
+            if los {
+                self.slepen = None;
+                if let Some((_, q)) = doel { self.naar_map(paden, q, ctrl); }
+            } else { ctx.request_repaint(); }
         }
 
         // klikken verwerken: gewoon = alleen deze, Ctrl = erbij/eraf, Shift = van-tot, rechts = (erbij) kiezen voor het menu
@@ -1093,6 +1514,20 @@ impl eframe::App for App {
                 self.selectie.clear(); self.selectie.insert(it.pad.clone()); self.anker = Some(idx);
                 self.kies(&it, ctx);
             }
+        }
+        // bestanden van buiten (Windows Verkenner, bureaublad) hierin laten vallen: zoals Windows: zelfde schijf = verplaatsen, andere schijf = kopiëren, Ctrl = kopiëren
+        let (gevallen, ctrl_nu) = ctx.input(|i| (i.raw.dropped_files.clone(), i.modifiers.command));
+        let van_buiten: Vec<PathBuf> = gevallen.iter().filter_map(|f| f.path.clone()).collect();
+        if !van_buiten.is_empty() && self.tocht.is_none() && self.dialoog.is_none() {
+            let schijf = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+            let kopie = ctrl_nu || van_buiten.iter().any(|p| schijf(p) != schijf(&self.map));
+            let doel = self.map.clone();
+            self.naar_map(van_buiten, doel, kopie);
+        }
+
+        if let Some(i) = tab_kies { self.naar_tab(i); }
+        if let Some((i, nieuw)) = tab_actie {
+            if nieuw { self.nieuwe_tab(); } else { let i = if i == usize::MAX { self.actief } else { i }; self.sluit_tab(i); }
         }
         if let Some(d) = doe { self.doe(d, &lijst); }
         if let Some(p) = naar { self.ga_naar(p, false); }
@@ -1142,7 +1577,7 @@ fn main() -> eframe::Result<()> {
         let i = i.to_rgba8(); let (w, h) = i.dimensions();
         egui::IconData { rgba: i.into_raw(), width: w, height: h }
     });
-    let mut v = egui::ViewportBuilder::default().with_title("DraveVerkenner").with_inner_size([1400.0, 860.0]).with_min_inner_size([980.0, 560.0]);
+    let mut v = egui::ViewportBuilder::default().with_title("DraveVerkenner").with_inner_size([1400.0, 860.0]).with_min_inner_size([980.0, 560.0]).with_drag_and_drop(true);
     if let Some(i) = icoon_ { v = v.with_icon(i); }
     eframe::run_native("DraveVerkenner", eframe::NativeOptions { viewport: v, ..Default::default() },
         Box::new(|cc| {
